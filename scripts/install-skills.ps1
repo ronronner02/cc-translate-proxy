@@ -1,10 +1,26 @@
 ﻿param(
-    [string]$PanelUrl = $env:CC_I18N_PANEL_URL,
-    [string]$ClaudeDir = $(if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME ".claude" }),
-    [string]$RepoRawBase = $(if ($env:CC_I18N_REPO_RAW_BASE) { $env:CC_I18N_REPO_RAW_BASE } else { "https://raw.githubusercontent.com/ronronner02/cc-translate-proxy/main" })
+    [string]$PanelUrl = "",
+    [string]$ClaudeDir = "",
+    [string]$RepoRawBase = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $PanelUrl) { $PanelUrl = $env:CC_I18N_PANEL_URL }
+if (-not $ClaudeDir) {
+    if ($env:CLAUDE_CONFIG_DIR) {
+        $ClaudeDir = $env:CLAUDE_CONFIG_DIR
+    } else {
+        $ClaudeDir = Join-Path $HOME ".claude"
+    }
+}
+if (-not $RepoRawBase) {
+    if ($env:CC_I18N_REPO_RAW_BASE) {
+        $RepoRawBase = $env:CC_I18N_REPO_RAW_BASE
+    } else {
+        $RepoRawBase = "https://raw.githubusercontent.com/ronronner02/cc-translate-proxy/main"
+    }
+}
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $intlDir = Join-Path $ClaudeDir "skills\intl"
