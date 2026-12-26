@@ -7,7 +7,7 @@ def main() -> None:
     cfg = Config.from_env()
     uvicorn.run(
         "cc_i18n_proxy.server:app",
-        host="127.0.0.1",
+        host=cfg.listen_host,
         port=cfg.listen_port,
         log_level="info",
     )

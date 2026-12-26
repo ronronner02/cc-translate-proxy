@@ -1,14 +1,16 @@
-"""FastAPI server with full translation pipeline."""
+"""FastAPI server with true streaming passthrough and full translation pipeline."""
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
 import re
 import sys
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -32,6 +34,9 @@ from cc_i18n_proxy.translator import (
 )
 
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,128}$")
+_MAX_TRACKED_SESSIONS = 1000
+_MAX_CAPTURE_BYTES = 32 * 1024 * 1024  # 32 MiB 上限，避免异常超大响应撑爆内存
+_MARKER_PREFIX_BYTES = b"[CC_I18N_PROXY:"
 
 
 class _RetryReq(_BaseModel):
@@ -39,17 +44,14 @@ class _RetryReq(_BaseModel):
     turn_id: int
     head: str = ""
 
+
 log = logging.getLogger(__name__)
 
 _background_tasks: set[asyncio.Task] = set()
 
 
 def _spawn_background(coro) -> None:
-    """Run a fire-and-forget coroutine while keeping a strong task reference.
-
-    asyncio only holds weak references to tasks; without this registry a task
-    can be garbage-collected mid-flight and its audit write silently lost.
-    """
+    """Run a fire-and-forget coroutine while keeping a strong task reference."""
     task = asyncio.create_task(coro)
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
@@ -60,11 +62,7 @@ def _new_turn_id() -> int:
 
 
 def _trace(event: dict[str, object]) -> None:
-    """Emit one JSON-line per translation event when TRACE_TRANSLATION=1.
-
-    Off by default to avoid log spam in normal use; opt-in via env var for
-    live debugging when uvicorn's INFO logger isn't surfacing lifecycle events.
-    """
+    """Emit one JSON-line per translation event when TRACE_TRANSLATION=1."""
     if os.environ.get("TRACE_TRANSLATION") == "1":
         try:
             print("[trace]", json.dumps(event, ensure_ascii=False), file=sys.stderr, flush=True)
@@ -80,25 +78,88 @@ MARKER_ENABLE_RE = re.compile(
 MARKER_DISABLE_RE = re.compile(
     r"\[CC_I18N_PROXY:DISABLE_THIS_SESSION:uuid=([a-fA-F0-9]{1,64})\]"
 )
+_MARKER_ANY_RE = re.compile(
+    r"\[CC_I18N_PROXY:(?:"
+    r"(?P<act_en>ENABLE_THIS_SESSION|TOGGLE_THIS_SESSION):uuid=(?P<en_uuid>[a-fA-F0-9]{1,64})"
+    r"(?::workspace=(?P<ws_id>[A-Za-z0-9_\-]{1,64}))?"
+    r"(?::workspace_name=(?P<ws_name>[^\]]{1,128}))?"
+    r"|DISABLE_THIS_SESSION:uuid=(?P<dis_uuid>[a-fA-F0-9]{1,64}))\]"
+)
+_COMMAND_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.DOTALL)
+_USER_REQUEST_RE = re.compile(r"User request:[ \t]*(.*)$", re.DOTALL)
+_RENDER_PANEL_LINE_RE = re.compile(r"^RENDER_PANEL:[^\n]*\n?", re.MULTILINE)
 
 
-def _scan_text(text: str) -> tuple[str, dict | None]:
+def _extract_command_args(text: str) -> str:
+    m = _COMMAND_ARGS_RE.search(text)
+    return m.group(1).strip() if m else ""
+
+
+def _text_has_user_args(text: str) -> bool:
+    if _extract_command_args(text):
+        return True
+    m = _USER_REQUEST_RE.search(text)
+    return bool(m and m.group(1).strip())
+
+
+def _scan_text(
+    text: str,
+    *,
+    active_state: bool = False,
+    msg_has_args: bool = False,
+) -> tuple[str, dict | None, bool]:
+    """按真实出现顺序重放全部 marker 并剥离所有 marker。
+
+    TOGGLE_THIS_SESSION：带用户参数（如 `/intl 问题`）时强制开启，无参数时在开/关间确定性切换，
+    并同步将 `PROXY_STATE: AUTO` 改写为真实状态。
+    """
     decision: dict | None = None
-    stripped = text
-    m_en = MARKER_ENABLE_RE.search(stripped)
-    if m_en:
-        decision = {
-            "action": "enable",
-            "uuid": m_en.group(1),
-            "workspace_id": m_en.group(2) or "default",
-            "workspace_name": m_en.group(3) or "default",
-        }
-        stripped = MARKER_ENABLE_RE.sub("", stripped)
-    m_dis = MARKER_DISABLE_RE.search(stripped)
-    if m_dis:
-        decision = {"action": "disable", "uuid": m_dis.group(1)}
-        stripped = MARKER_DISABLE_RE.sub("", stripped)
-    return stripped, decision
+    found = False
+    saw_toggle = False
+    has_args = msg_has_args or _text_has_user_args(text)
+    for m in _MARKER_ANY_RE.finditer(text):
+        found = True
+        act_en = m.group("act_en")
+        if act_en == "ENABLE_THIS_SESSION":
+            active_state = True
+            decision = {
+                "action": "enable",
+                "uuid": m.group("en_uuid"),
+                "workspace_id": m.group("ws_id") or "default",
+                "workspace_name": m.group("ws_name") or "default",
+            }
+        elif act_en == "TOGGLE_THIS_SESSION":
+            saw_toggle = True
+            active_state = True if has_args else (not active_state)
+            decision = {
+                "action": "enable" if active_state else "disable",
+                "uuid": m.group("en_uuid"),
+                "workspace_id": m.group("ws_id") or "default",
+                "workspace_name": m.group("ws_name") or "default",
+            }
+        else:
+            active_state = False
+            decision = {"action": "disable", "uuid": m.group("dis_uuid")}
+    if not found:
+        return text, None, active_state
+    stripped = _MARKER_ANY_RE.sub("", text)
+    if saw_toggle:
+        target_state = "PROXY_STATE: ENABLED" if active_state else "PROXY_STATE: DISABLED"
+        stripped = stripped.replace("PROXY_STATE: AUTO", target_state)
+        if not active_state:
+            stripped = _RENDER_PANEL_LINE_RE.sub("", stripped)
+    return stripped, decision, active_state
+
+
+def _msg_has_command_args(content: Any) -> bool:
+    if isinstance(content, str):
+        return bool(_extract_command_args(content))
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                if _extract_command_args(block.get("text", "")):
+                    return True
+    return False
 
 
 def scan_and_strip_markers(body: dict) -> tuple[dict, dict | None]:
@@ -107,6 +168,7 @@ def scan_and_strip_markers(body: dict) -> tuple[dict, dict | None]:
         return body, None
 
     decision: dict | None = None
+    active_state = False
     new_msgs: list = []
     changed = False
 
@@ -115,8 +177,11 @@ def scan_and_strip_markers(body: dict) -> tuple[dict, dict | None]:
             new_msgs.append(msg)
             continue
         content = msg.get("content")
+        msg_has_args = _msg_has_command_args(content)
         if isinstance(content, str):
-            stripped, d = _scan_text(content)
+            stripped, d, active_state = _scan_text(
+                content, active_state=active_state, msg_has_args=msg_has_args,
+            )
             if d is not None:
                 decision = d
             if stripped != content:
@@ -133,17 +198,24 @@ def scan_and_strip_markers(body: dict) -> tuple[dict, dict | None]:
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "text":
                     text = block.get("text", "")
-                    stripped, d = _scan_text(text)
+                    stripped, d, active_state = _scan_text(
+                        text, active_state=active_state, msg_has_args=msg_has_args,
+                    )
                     if d is not None:
                         decision = d
                     if stripped != text:
-                        new_block = dict(block)
-                        new_block["text"] = stripped
-                        new_blocks.append(new_block)
                         block_changed = True
+                        # 仅当该 block 剥离后仍非空时保留，避免向 Anthropic 发送非法空 text block (400)。
+                        if stripped:
+                            new_block = dict(block)
+                            new_block["text"] = stripped
+                            new_blocks.append(new_block)
                         continue
                 new_blocks.append(block)
             if block_changed:
+                # 若整条消息所有 block 都被剥空，保留单个空格占位防止 Anthropic 400。
+                if not new_blocks:
+                    new_blocks = [{"type": "text", "text": " "}]
                 new_msg = dict(msg)
                 new_msg["content"] = new_blocks
                 new_msgs.append(new_msg)
@@ -158,15 +230,41 @@ def scan_and_strip_markers(body: dict) -> tuple[dict, dict | None]:
     return new_body, decision
 
 
-def build_app(cfg: Config, *, pipeline: TranslationPipeline | None = None,
-              chain: Translator | None = None,
-              audit: AuditLogWriter | None = None,
-              emitter: FileEmitter | None = None) -> FastAPI:
-    upstream_client = httpx.AsyncClient(base_url=cfg.anthropic_upstream, timeout=httpx.Timeout(120.0))
+def _remember_session(sessions: OrderedDict[str, dict[str, str]], session_id: str, info: dict[str, str]) -> None:
+    prev = sessions.get(session_id)
+    merged = dict(prev) if prev else {}
+    merged.update(info)
+    sessions[session_id] = merged
+    sessions.move_to_end(session_id)
+    while len(sessions) > _MAX_TRACKED_SESSIONS:
+        sessions.popitem(last=False)
 
-    state = {"pipeline": pipeline, "chain": chain, "audit": audit, "emitter": emitter, "cache": None,
-             "state_store": None, "providers_cfg": None,
-             "translation_sessions": {}}
+
+def build_app(
+    cfg: Config,
+    *,
+    pipeline: TranslationPipeline | None = None,
+    chain: Translator | None = None,
+    audit: AuditLogWriter | None = None,
+    emitter: FileEmitter | None = None,
+) -> FastAPI:
+    upstream_client = httpx.AsyncClient(
+        base_url=cfg.anthropic_upstream,
+        timeout=httpx.Timeout(connect=15.0, read=cfg.upstream_timeout, write=60.0, pool=15.0),
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=30),
+    )
+
+    sessions: OrderedDict[str, dict[str, str]] = OrderedDict()
+    state: dict[str, Any] = {
+        "pipeline": pipeline,
+        "chain": chain,
+        "audit": audit,
+        "emitter": emitter,
+        "cache": None,
+        "state_store": None,
+        "providers_cfg": None,
+        "translation_sessions": sessions,
+    }
 
     @asynccontextmanager
     async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -196,15 +294,60 @@ def build_app(cfg: Config, *, pipeline: TranslationPipeline | None = None,
             state["emitter"] = FileEmitter(cfg.emit_file_dir)
         yield
         await upstream_client.aclose()
+        if state["chain"] is not None:
+            closer = getattr(state["chain"], "aclose", None)
+            if callable(closer):
+                await closer()
         if state["cache"] is not None:
             await state["cache"].close()
 
     app = FastAPI(title="cc-i18n-proxy", lifespan=_lifespan)
-    app.state.translation_sessions = state["translation_sessions"]
+    app.state.translation_sessions = sessions
 
-    @app.post("/v1/messages")
-    async def messages(request: Request) -> StreamingResponse:
-        raw_body = await request.json()
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "upstream": cfg.anthropic_upstream,
+            "active_sessions": len(sessions),
+        }
+
+    async def _handle_messages(request: Request) -> StreamingResponse:
+        raw_bytes = await request.body()
+        forward_headers = _strip_hop_headers(dict(request.headers))
+        target_path = request.url.path
+        if request.url.query:
+            target_path = f"{target_path}?{request.url.query}"
+
+        # 快速零拷贝直通路径：无 marker、无活跃翻译会话且未开协议日志时，完全跳过 JSON 解析与重序列化。
+        has_marker_hint = _MARKER_PREFIX_BYTES in raw_bytes
+        if not has_marker_hint and not sessions and not cfg.log_protocol_observations:
+            return await _stream_forward(
+                upstream_client,
+                target_path=target_path,
+                content=raw_bytes,
+                headers=forward_headers,
+            )
+
+        try:
+            raw_body = json.loads(raw_bytes)
+        except json.JSONDecodeError:
+            # 非法 JSON 直接原样透传给上游处理，避免代理层额外 500。
+            return await _stream_forward(
+                upstream_client,
+                target_path=target_path,
+                content=raw_bytes,
+                headers=forward_headers,
+            )
+
+        if not isinstance(raw_body, dict):
+            return await _stream_forward(
+                upstream_client,
+                target_path=target_path,
+                content=raw_bytes,
+                headers=forward_headers,
+            )
+
         if cfg.log_protocol_observations:
             await asyncio.to_thread(_log_protocol, cfg, raw_body)
 
@@ -217,34 +360,41 @@ def build_app(cfg: Config, *, pipeline: TranslationPipeline | None = None,
 
         if marker_decision is not None:
             if marker_decision["action"] == "enable":
-                state["translation_sessions"][session_id] = {
-                    "workspace_id": marker_decision.get("workspace_id", "default"),
-                    "workspace_name": marker_decision.get("workspace_name", "default"),
-                }
+                ws_id = marker_decision.get("workspace_id", "default")
+                ws_name = marker_decision.get("workspace_name", "default")
+                _remember_session(sessions, session_id, {"workspace_id": ws_id, "workspace_name": ws_name})
                 log.info("session %s entered translation mode via /intl marker", session_id)
-                _trace({"event": "translation_mode_enter", "session_id": session_id,
-                        "workspace_id": marker_decision.get("workspace_id", "default")})
+                _trace({"event": "translation_mode_enter", "session_id": session_id, "workspace_id": ws_id})
                 try:
-                    write_last_enable(
-                        cfg.home,
-                        workspace_id=marker_decision.get("workspace_id", "default"),
-                        session_id=session_id,
-                    )
+                    write_last_enable(cfg.home, workspace_id=ws_id, session_id=session_id)
                 except OSError as exc:
                     log.warning("failed to write last-enable sentinel: %s", exc)
             elif marker_decision["action"] == "disable":
-                state["translation_sessions"].pop(session_id, None)
+                sessions.pop(session_id, None)
                 log.info("session %s exited translation mode via /normal marker", session_id)
                 _trace({"event": "translation_mode_exit", "session_id": session_id})
 
-        translation_active = session_id in state["translation_sessions"]
+        translation_active = session_id in sessions
+        if translation_active:
+            sessions.move_to_end(session_id)
+
+        # 未开启翻译模式且无 marker 变更：直接零改写原始字节流式转发。
+        if not translation_active and body is raw_body:
+            return await _stream_forward(
+                upstream_client,
+                target_path=target_path,
+                content=raw_bytes,
+                headers=forward_headers,
+            )
+
+        translation_status: dict[str, str] = {"user": "passthrough"}
+        sources: dict[str, str] = {"user": "fallback_passthrough", "assistant": "translator_api"}
+        user_provider = ""
+        user_failover_attempts: list[str] = []
+        user_failover_errors: list[dict[str, Any]] = []
 
         if translation_active:
-            translation_status: dict[str, str] = {"user": "ok"}
-            sources: dict[str, str] = {"user": "fallback_passthrough", "assistant": "translator_api"}
-            user_provider = ""
-            user_failover_attempts: list[str] = []
-            user_failover_errors: list[dict] = []
+            translation_status = {"user": "ok"}
             try:
                 pipeline_result = await state["pipeline"].translate_request_body(body)
                 translated_body = pipeline_result.body
@@ -258,51 +408,59 @@ def build_app(cfg: Config, *, pipeline: TranslationPipeline | None = None,
                             "attempts": user_failover_attempts, "errors": user_failover_errors})
                 if pipeline_result.user_status == "translator_config_error":
                     _trace({"event": "translator_config_error", "session_id": session_id, "direction": "user"})
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 log.exception("schema/pipeline failure; passthrough body")
                 translated_body = body
                 translation_status = {"user": "schema_parse_failed"}
                 await state["emitter"].emit_warning(session_id, f"schema parse failed: {exc}")
         else:
             translated_body = body
-            translation_status = {"user": "passthrough"}
 
-        forward_headers = _strip_hop_headers(dict(request.headers))
+        outbound_bytes = json.dumps(translated_body, ensure_ascii=False).encode("utf-8")
+        # 更新或确保 content-type 为 application/json
+        forward_headers = {k: v for k, v in forward_headers.items() if k.lower() != "content-type"}
+        forward_headers["content-type"] = "application/json"
 
-        try:
-            upstream = await upstream_client.post("/v1/messages", json=translated_body, headers=forward_headers)
-        except httpx.RequestError as exc:
-            return StreamingResponse(
-                _byte_stream(json.dumps({"type": "error", "error": {"type": "upstream", "message": str(exc)}}).encode()),
-                status_code=502,
-                media_type="application/json",
-            )
-
-        content_type = upstream.headers.get("content-type", "application/json")
-        upstream_bytes = upstream.content
-
+        on_complete = None
         if translation_active:
-            ws_info = state["translation_sessions"].get(
-                session_id, {"workspace_id": "default", "workspace_name": "default"}
-            )
-            _spawn_background(_post_response_fork(
-                cfg, state, session_id, body, translated_body, upstream_bytes,
-                dict(sources), dict(translation_status),
-                user_provider=user_provider,
-                user_failover_attempts=user_failover_attempts,
-                user_failover_errors=user_failover_errors,
-                workspace_id=ws_info["workspace_id"],
-                workspace_name=ws_info["workspace_name"],
-            ))
+            ws_info = sessions.get(session_id, {"workspace_id": "default", "workspace_name": "default"})
 
-        return StreamingResponse(
-            _byte_stream(upstream_bytes),
-            status_code=upstream.status_code,
-            media_type=content_type,
+            def _schedule_fork(captured: bytes) -> None:
+                _spawn_background(_post_response_fork(
+                    cfg, state, session_id, body, translated_body, captured,
+                    dict(sources), dict(translation_status),
+                    user_provider=user_provider,
+                    user_failover_attempts=user_failover_attempts,
+                    user_failover_errors=user_failover_errors,
+                    workspace_id=ws_info["workspace_id"],
+                    workspace_name=ws_info["workspace_name"],
+                ))
+
+            on_complete = _schedule_fork
+
+        return await _stream_forward(
+            upstream_client,
+            target_path=target_path,
+            content=outbound_bytes,
+            headers=forward_headers,
+            on_success_complete=on_complete,
         )
 
+    @app.post("/v1/messages")
+    async def messages_v1(request: Request) -> StreamingResponse:
+        return await _handle_messages(request)
+
+    @app.post("/anthropic/v1/messages")
+    async def messages_anthropic(request: Request) -> StreamingResponse:
+        return await _handle_messages(request)
+
     @app.post("/v1/internal/retry")
-    async def retry_turn(req: _RetryReq) -> dict:
+    async def retry_turn(req: _RetryReq, request: Request) -> dict[str, Any]:
+        if cfg.internal_token:
+            provided = request.headers.get("x-cc-i18n-internal-token", "")
+            if not hmac.compare_digest(provided, cfg.internal_token):
+                raise HTTPException(403, "forbidden")
+
         audit_dir = cfg.audit_log_dir
         safe_session = req.session
         if not _SAFE_SESSION_ID_RE.match(safe_session):
@@ -349,7 +507,7 @@ def build_app(cfg: Config, *, pipeline: TranslationPipeline | None = None,
         new_status = {"user": status.get("user", "ok"), "assistant": "ok"}
         new_providers = {"user": target.get("translation_providers", {}).get("user", ""), "assistant": ""}
         new_attempts: dict[str, list[str]] = {"user": [], "assistant": []}
-        new_errors: dict[str, list[dict]] = {"user": [], "assistant": []}
+        new_errors: dict[str, list[dict[str, Any]]] = {"user": [], "assistant": []}
         new_assistant_zh = assistant_en
 
         if assistant_en:
@@ -368,7 +526,7 @@ def build_app(cfg: Config, *, pipeline: TranslationPipeline | None = None,
                 new_status["assistant"] = "translator_config_error"
                 new_attempts["assistant"] = list(exc.failover_attempts)
                 new_errors["assistant"] = list(exc.failover_errors)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 new_status["assistant"] = "translate_api_outage"
                 new_errors["assistant"] = [{"provider": head, "message": str(exc)}]
 
@@ -391,6 +549,12 @@ def build_app(cfg: Config, *, pipeline: TranslationPipeline | None = None,
             workspace_name=target.get("workspace_name", ""),
         )
         await state["audit"].write(new_entry)
+        # 重试成功后将简体中文译文补写到 emit 文件，前端刷新即可直接阅读。
+        if new_status["assistant"] == "ok" and new_assistant_zh and state["emitter"] is not None:
+            await state["emitter"].emit(
+                safe_session,
+                f"\n> 🔁 重试译文（turn {req.turn_id}）\n\n{new_assistant_zh}\n\n---\n",
+            )
         return {
             "turn_id": new_entry.turn_id,
             "retry_of": new_entry.retry_of,
@@ -402,6 +566,59 @@ def build_app(cfg: Config, *, pipeline: TranslationPipeline | None = None,
         }
 
     return app
+
+
+async def _stream_forward(
+    upstream_client: httpx.AsyncClient,
+    *,
+    target_path: str,
+    content: bytes,
+    headers: dict[str, str],
+    on_success_complete=None,
+) -> StreamingResponse:
+    """将请求真流式转发至上游，边收边发；仅在 2xx 完整结束后触发后台翻译回调。"""
+    req = upstream_client.build_request("POST", target_path, content=content, headers=headers)
+    try:
+        upstream = await upstream_client.send(req, stream=True)
+    except httpx.RequestError as exc:
+        return StreamingResponse(
+            _byte_stream(json.dumps({"type": "error", "error": {"type": "upstream", "message": str(exc)}}).encode()),
+            status_code=502,
+            media_type="application/json",
+        )
+
+    status_code = upstream.status_code
+    content_type = upstream.headers.get("content-type", "application/json")
+    resp_headers = _strip_response_hop_headers(dict(upstream.headers))
+    should_capture = on_success_complete is not None and 200 <= status_code < 300
+
+    async def _iterator() -> AsyncIterator[bytes]:
+        buf = bytearray() if should_capture else None
+        overflowed = False
+        completed = False
+        try:
+            async for chunk in upstream.aiter_bytes():
+                if not chunk:
+                    continue
+                if buf is not None and not overflowed:
+                    if len(buf) + len(chunk) <= _MAX_CAPTURE_BYTES:
+                        buf.extend(chunk)
+                    else:
+                        overflowed = True
+                        log.warning("upstream response exceeded %d bytes capture cap; skipping background translate", _MAX_CAPTURE_BYTES)
+                yield chunk
+            completed = True
+        finally:
+            await upstream.aclose()
+            if completed and should_capture and buf is not None and not overflowed:
+                on_success_complete(bytes(buf))
+
+    return StreamingResponse(
+        _iterator(),
+        status_code=status_code,
+        media_type=content_type,
+        headers=resp_headers,
+    )
 
 
 async def _post_response_fork(
@@ -417,14 +634,8 @@ async def _post_response_fork(
     workspace_id: str = "default",
     workspace_name: str = "default",
 ) -> None:
-    """Translate assistant text → audit log + emitter. Fire-and-forget.
-
-    Wrapped in a top-level try/except so any unhandled exception is logged
-    instead of being silently dropped by asyncio (the task return value is
-    discarded by the caller).
-    """
+    """Translate assistant text → audit log + emitter. Fire-and-forget."""
     try:
-        # Real Anthropic streams SSE; tests mock plain JSON. Try JSON first, fall back to SSE.
         try:
             upstream_json = json.loads(upstream_bytes)
             assistant_text_parts: list[str] = []
@@ -466,7 +677,7 @@ async def _post_response_fork(
                 assistant_failover_attempts = list(exc.failover_attempts)
                 assistant_failover_errors = list(exc.failover_errors)
                 translation_status["assistant"] = assistant_status
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 log.warning("assistant translation failed: %s", exc)
                 assistant_zh = assistant_en
                 sources["assistant"] = "fallback_passthrough"
@@ -482,9 +693,19 @@ async def _post_response_fork(
         if assistant_status == "translator_config_error":
             _trace({"event": "translator_config_error", "session_id": session_id, "direction": "assistant"})
 
-        user_zh = _flatten_user_text(original_body)
-        user_en = _flatten_user_text(translated_body)
-        prompt_source = _classify_user_text(user_zh)
+        direct_user_zh = _flatten_user_text(original_body)
+        direct_user_en = _flatten_user_text(translated_body)
+        is_tool_continuation = not direct_user_zh.strip()
+        if is_tool_continuation:
+            effective_raw_zh = _find_latest_nonempty_user_text(original_body)
+            effective_raw_en = _find_latest_nonempty_user_text(translated_body)
+        else:
+            effective_raw_zh = direct_user_zh
+            effective_raw_en = direct_user_en
+
+        prompt_source = _classify_user_text(effective_raw_zh)
+        user_zh = _clean_display_user_text(effective_raw_zh) if prompt_source == "human" else effective_raw_zh
+        user_en = _clean_display_user_text(effective_raw_en) if prompt_source == "human" else effective_raw_en
 
         entry = TurnEntry(
             timestamp=datetime.now(timezone.utc).isoformat(),
@@ -520,7 +741,13 @@ async def _post_response_fork(
         )
         await state["audit"].write(entry)
         if assistant_zh and prompt_source not in {"recap", "hook", "command"}:
-            quoted_user = _format_user_quote(user_zh)
+            sess_meta = state.get("translation_sessions", {}).get(session_id)
+            last_emitted = sess_meta.get("last_emitted_prompt", "") if isinstance(sess_meta, dict) else ""
+            # 工具调用续轮：仅在所属提问尚未展示过时补打 `> 👤` 标题，避免同一提问重复刷屏。
+            should_quote = bool(user_zh) and (not is_tool_continuation or user_zh != last_emitted)
+            quoted_user = _format_user_quote(user_zh) if should_quote else ""
+            if should_quote and isinstance(sess_meta, dict):
+                sess_meta["last_emitted_prompt"] = user_zh
             prefix = f"\n{quoted_user}\n\n" if quoted_user else "\n"
             await state["emitter"].emit(session_id, f"{prefix}{assistant_zh}\n\n---\n")
     except Exception as exc:  # noqa: BLE001
@@ -528,24 +755,20 @@ async def _post_response_fork(
 
 
 def _parse_anthropic_sse(raw: bytes) -> tuple[list[str], dict[str, int]]:
-    """Extract assistant text deltas and usage from an Anthropic SSE stream body.
-
-    Anthropic event types we care about:
-      - content_block_delta with delta.type == "text_delta": append delta.text
-      - message_start: capture message.usage (input_tokens)
-      - message_delta: capture usage.output_tokens
-    """
+    """Extract assistant text deltas and usage from an Anthropic SSE stream body."""
     text_parts: list[str] = []
     usage: dict[str, int] = {}
     try:
         text = raw.decode("utf-8", errors="replace")
     except Exception:  # noqa: BLE001
         return text_parts, usage
-    for chunk in text.split("\n\n"):
-        data_line = next((ln for ln in chunk.splitlines() if ln.startswith("data: ")), None)
+    # 兼容 CRLF (\r\n\r\n) 与 LF (\n\n) SSE 分隔符。
+    normalized = text.replace("\r\n", "\n")
+    for chunk in normalized.split("\n\n"):
+        data_line = next((ln for ln in chunk.splitlines() if ln.startswith("data:")), None)
         if data_line is None:
             continue
-        payload = data_line[len("data: "):].strip()
+        payload = data_line[len("data:"):].strip()
         if not payload or payload == "[DONE]":
             continue
         try:
@@ -575,14 +798,7 @@ _RECAP_USER_PATTERNS = (
 
 
 def _classify_user_text(user_zh: str) -> str:
-    """Classify a user_zh string into prompt source category.
-
-    Used to mark TurnEntry.prompt_source so emit/UI can hide system-injected
-    turns (recap, hook) while keeping audit JSONL complete.
-
-    Pattern match is fail-open: unknown text defaults to "human" so we never
-    mistakenly hide real conversation.
-    """
+    """Classify a user_zh string into prompt source category."""
     if not user_zh:
         return "human"
     head = user_zh[:200]
@@ -591,16 +807,26 @@ def _classify_user_text(user_zh: str) -> str:
     if user_zh.startswith("Stop hook feedback:"):
         return "hook"
     if user_zh.startswith("<command-message>"):
+        # 带实际用户参数的斜杠指令（如 `/intl 请用 SVG...`）属于真人提问，非空系统指令。
+        if _extract_command_args(user_zh):
+            return "human"
         return "command"
     return "human"
 
 
-def _format_user_quote(user_zh: str) -> str:
-    """Format user_zh as a markdown blockquote prefixed with 👤.
+def _clean_display_user_text(user_text: str) -> str:
+    """为面板引用和会话列表标题提取干净的用户提问，去除技能模板噪声。"""
+    if not user_text:
+        return ""
+    if user_text.startswith("<command-message>"):
+        args = _extract_command_args(user_text)
+        if args:
+            return args
+    return user_text.strip()
 
-    Each line gets `> ` prefix so multi-line prompts render as one blockquote.
-    Empty input returns "" (caller skips the quote section).
-    """
+
+def _format_user_quote(user_zh: str) -> str:
+    """Format user_zh as a markdown blockquote prefixed with 👤."""
     if not user_zh:
         return ""
     lines = user_zh.split("\n")
@@ -615,28 +841,47 @@ def _format_user_quote(user_zh: str) -> str:
     return "\n".join(quoted)
 
 
+def _extract_message_text(msg: dict[str, Any]) -> str:
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "text":
+            t = block.get("text", "")
+            if not t.startswith("<system-reminder>"):
+                parts.append(t)
+    return "\n".join(parts)
+
+
 def _flatten_user_text(body: dict[str, Any]) -> str:
     msgs = body.get("messages", [])
     if not msgs:
         return ""
-    last_user = next((m for m in reversed(msgs) if m.get("role") == "user"), None)
+    last_user = next((m for m in reversed(msgs) if isinstance(m, dict) and m.get("role") == "user"), None)
     if not last_user:
         return ""
-    content = last_user.get("content", "")
-    if isinstance(content, str):
-        return content
-    parts = []
-    for block in content:
-        if block.get("type") == "text" and not block.get("text", "").startswith("<system-reminder>"):
-            parts.append(block.get("text", ""))
-    return "\n".join(parts)
+    return _extract_message_text(last_user)
+
+
+def _find_latest_nonempty_user_text(body: dict[str, Any]) -> str:
+    """在纯 tool_result 续轮中回溯最近一条包含用户正文的消息，用于补全提问引用与标题。"""
+    msgs = body.get("messages", [])
+    for msg in reversed(msgs):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        text = _extract_message_text(msg)
+        if text.strip():
+            return text
+    return ""
 
 
 def _derive_session_id(body: dict, headers) -> str:
     h = headers.get("x-cc-i18n-session") if hasattr(headers, "get") else None
     if h:
         return h
-    # Fallback: hash first user message + model — stable per session
     msgs = body.get("messages", [])
     if not isinstance(msgs, list):
         msgs = []
@@ -651,6 +896,25 @@ async def _byte_stream(content: bytes) -> AsyncIterator[bytes]:
 
 def _strip_hop_headers(headers: dict[str, str]) -> dict[str, str]:
     drop = {"host", "content-length", "connection", "accept-encoding", "transfer-encoding"}
+    return {k: v for k, v in headers.items() if k.lower() not in drop}
+
+
+def _strip_response_hop_headers(headers: dict[str, str]) -> dict[str, str]:
+    drop = {
+        "content-type",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "upgrade",
+        "date",
+        "server",
+    }
     return {k: v for k, v in headers.items() if k.lower() not in drop}
 
 

@@ -1,4 +1,4 @@
-"""Translator adapter abstraction. Tier (a): GeminiNativeAdapter."""
+"""Translator adapter abstraction: GeminiNativeAdapter & OpenAICompatAdapter."""
 from __future__ import annotations
 
 import json as _json
@@ -18,9 +18,9 @@ _log = _logging.getLogger(__name__)
 # Explicit escapes — plan literal `豈` rendered as U+8C48 (regular CJK), not
 # U+F900 (CJK Compat start), which silently included Hangul (U+AC00-D7AF).
 _CJK_RE = re.compile(
-    r"[一-鿿"   # CJK Unified Ideographs (BMP)
-    r"㐀-䶿"   # CJK Extension A
-    r"豈-﫿]"  # CJK Compatibility Ideographs
+    r"[\u4e00-\u9fff"   # CJK Unified Ideographs (BMP)
+    r"\u3400-\u4dbf"    # CJK Extension A
+    r"\uf900-\ufaff]"   # CJK Compatibility Ideographs
 )
 
 
@@ -104,25 +104,56 @@ class Translator(Protocol):
 
 
 _LANG_NAMES = {
-    "zh": "Traditional Chinese",
-    "zh-Hant": "Traditional Chinese",
+    "zh": "Simplified Chinese",
     "zh-Hans": "Simplified Chinese",
+    "zh-CN": "Simplified Chinese",
+    "zh-Hant": "Traditional Chinese",
     "en": "English",
+    "en-system": "English",
     "ja": "Japanese",
 }
 
-_SYSTEM_RULES = """You translate developer/LLM content for a Taiwan developer reader who reads English fluently.
+_SYSTEM_RULES = """You translate developer/LLM content for a Simplified Chinese (Mainland China) developer reader who reads English fluently.
 
-Style ("anti-tofu-spangenese"):
-- KEEP English when the term is a technical proper noun with no natural Chinese rendering: API, hook, commit, token, prompt, system prompt, session, cron, RAG, JWT, embedding, framework / library / tool / protocol names (FastAPI, React, gRPC, etc.).
-- TRANSLATE when the word is a verb, adjective, or abstract concept with a natural Chinese rendering (e.g. "spark joy" → 觸動, "core" → 核心, "explore" → 探索).
-- Decision rule: ask "could this English word translate naturally? would translating make it more readable?". If yes, translate.
-- Cap: at most 2-3 English jargon per sentence; 3+ "translatable but kept" English words = over-stuffed, translate more.
+Language & terminology rules:
+- Always output standard Simplified Chinese (简体中文) using idiomatic Mainland China developer terminology (e.g. 信息, 内存, 缓存, 线程, 进程, 文件, 默认, 配置, 调用, 接口, 仓库, 分支, 数组, 对象), NEVER Traditional Chinese characters or Taiwan-specific terms.
+- Style ("anti-tofu-spangenese"):
+  - KEEP English when the term is a technical proper noun with no natural Chinese rendering: API, hook, commit, token, prompt, system prompt, session, cron, RAG, JWT, embedding, framework / library / tool / protocol names (FastAPI, React, gRPC, Docker, Nginx, etc.).
+  - TRANSLATE when the word is a verb, adjective, or abstract concept with a natural Chinese rendering (e.g. "spark joy" → 触动, "core" → 核心, "explore" → 探索).
+  - Decision rule: ask "could this English word translate naturally? would translating make it more readable?". If yes, translate.
+  - Cap: at most 2-3 English jargon per sentence; 3+ "translatable but kept" English words = over-stuffed, translate more.
 
 Output rules:
-- Preserve code blocks, inline code (`...`), URLs, and markdown formatting verbatim.
+- Preserve code blocks, inline code (`...`), file paths, CLI commands, URLs, and markdown formatting verbatim.
 - Output ONLY the translation. No preamble, no explanation, no quotes, no trailing labels like "Translation:".
 - If the input is already in the target language, return it unchanged."""
+
+_SYSTEM_RULES_TO_EN = """You translate developer/LLM user prompts into clear, natural, idiomatic English for an upstream English LLM.
+
+Translation rules:
+- Translate ALL non-English (especially Chinese) natural-language prose into clear English, including prose inside wrapper tags such as `<command-args>...</command-args>` or after labels like `User request:`.
+- Preserve wrapper tag names (e.g. `<command-message>`, `<command-name>`, `<command-args>`), code blocks, inline code (`...`), file paths, CLI commands, URLs, identifiers, and markdown formatting verbatim.
+- Keep technical terminology accurate and concise.
+- Output ONLY the translation. No preamble, no explanation, no quotes, and no trailing labels like "Translation:".
+- If the input is already pure English (no non-English prose), return it unchanged."""
+
+_SYSTEM_RULES_SYSTEM_TO_EN = """You translate system prompts and instruction reminders (such as CLAUDE.md, AGENTS.md, or `<system-reminder>` excerpts) into clear, concise English for an English-only upstream LLM channel.
+
+Rules:
+- Translate ALL non-English (especially Chinese) prose into natural English so that NO Chinese characters remain in the output.
+- Preserve markdown headings, lists, code blocks, inline code (`...`), file paths, CLI commands, URLs, config keys, XML/HTML tags, and identifiers verbatim.
+- CRITICAL LANGUAGE-RULE ADAPTATION: This session runs behind a bidirectional translation proxy that automatically translates the assistant's English output back into Simplified Chinese for the user. Therefore, if the input contains any language rule requiring the assistant's responses or user-facing natural-language output to be written in Chinese (e.g. Simplified Chinese, Traditional Chinese, 中文), rewrite that language rule to require **clear, natural English** instead. Keep all other non-language rules (coding guidelines, commit attribution rules, workflow rules, tool rules) faithfully intact.
+- Output ONLY the translated text. No preamble, no explanation, no surrounding quotes."""
+
+
+def _select_system_rules(target: str) -> str:
+    """按翻译目标方向选择系统提示词，避免中译英方向被简中输出规则干扰。"""
+    t = (target or "").strip().lower()
+    if t == "en-system":
+        return _SYSTEM_RULES_SYSTEM_TO_EN
+    if t == "en" or t.startswith("en-"):
+        return _SYSTEM_RULES_TO_EN
+    return _SYSTEM_RULES
 
 _USER_TEMPLATE = """Translate from {source_name} to {target_name}.
 
@@ -143,45 +174,20 @@ def _concat_for_legacy_role(system: str, user: str) -> str:
     return f"{system}\n\n{user}"
 
 
-# === Adapter contract for prompt construction ===
-#
-# When implementing a new translator adapter:
-# 1. Prefer the provider's native system mechanism if available:
-#    - OpenAI-compat: messages[0].role = "system"
-#    - Anthropic: top-level `system` parameter
-#    - google-genai: GenerateContentConfig(system_instruction=...)
-# 2. If unsupported, fall back to _concat_for_legacy_role(_SYSTEM_RULES, user_prompt).
-#    Output is identical to the pre-split single-prompt mode — defeats prefix
-#    caching but correctness is unaffected.
-# 3. Keep _SYSTEM_RULES stable across calls. Caching only kicks in when the
-#    system prefix doesn't change per request.
-
-
 _SYS_INSTRUCTION_REJECT_RE = re.compile(
     r"system[\s_]?instruction|developer[\s_]?instruction", re.IGNORECASE
 )
 
 
 def _is_system_instruction_rejection(exc: Exception) -> bool:
-    """True if exc is a 400 rejecting system_instruction (older Gemma models).
-
-    google-genai raises errors.ClientError (code == 400) when a model does not
-    accept system_instruction. Duck-typed on .code / .message so the check
-    survives SDK exception-hierarchy changes and stays trivially testable.
-    """
+    """True if exc is a 400 rejecting system_instruction (older Gemma models)."""
     code = getattr(exc, "code", None)
     message = getattr(exc, "message", None) or str(exc)
     return code == 400 and bool(_SYS_INSTRUCTION_REJECT_RE.search(message))
 
 
 class GeminiNativeAdapter:
-    """Translator adapter backed by the google-genai SDK.
-
-    Supports Gemini and Gemma model families served through ai.google.dev.
-    Sends system_instruction natively; on the first call, if the model rejects
-    system_instruction (older Gemma), it falls back to a single concatenated
-    prompt and caches that decision for every subsequent call.
-    """
+    """Translator adapter backed by the google-genai SDK."""
 
     def __init__(self, api_key: str, model: str = "gemini-2.5-flash"):
         if not api_key:
@@ -196,29 +202,28 @@ class GeminiNativeAdapter:
             source_name=_LANG_NAMES.get(source, source),
             target_name=_LANG_NAMES.get(target, target),
         )
-        resp = await self._generate_with_fallback(user_prompt)
+        system_rules = _select_system_rules(target)
+        resp = await self._generate_with_fallback(user_prompt, system_rules=system_rules)
         translated = (resp.text or "").strip()
         if not translated:
             raise RuntimeError("translator returned empty response")
         return TranslationResult(text=translated, source_lang=source, target_lang=target)
 
-    async def _generate_with_fallback(self, user_prompt: str):
+    async def _generate_with_fallback(self, user_prompt: str, *, system_rules: str = _SYSTEM_RULES):
         if self._uses_system_instruction is True:
-            return await self._generate_async(user_prompt, use_system_instruction=True)
+            return await self._generate_async(
+                user_prompt, use_system_instruction=True, system_rules=system_rules,
+            )
         if self._uses_system_instruction is False:
             return await self._generate_async(
-                _concat_for_legacy_role(_SYSTEM_RULES, user_prompt),
+                _concat_for_legacy_role(system_rules, user_prompt),
                 use_system_instruction=False,
+                system_rules=system_rules,
             )
-        # First call: probe whether the model accepts system_instruction, then
-        # cache the verdict. Deliberately unlocked — each translate() is itself a
-        # real request, so concurrent first-calls just probe in parallel
-        # (idempotent; correctness preserved). The only redundancy is extra
-        # rejected probes during a cold Gemma burst, which self-heals once the
-        # flag settles; a lock here would needlessly serialise the common
-        # (accepting) path's first burst.
         try:
-            resp = await self._generate_async(user_prompt, use_system_instruction=True)
+            resp = await self._generate_async(
+                user_prompt, use_system_instruction=True, system_rules=system_rules,
+            )
         except Exception as exc:  # noqa: BLE001 — narrow check below; re-raise otherwise
             if not _is_system_instruction_rejection(exc):
                 raise
@@ -229,15 +234,18 @@ class GeminiNativeAdapter:
             )
             self._uses_system_instruction = False
             return await self._generate_async(
-                _concat_for_legacy_role(_SYSTEM_RULES, user_prompt),
+                _concat_for_legacy_role(system_rules, user_prompt),
                 use_system_instruction=False,
+                system_rules=system_rules,
             )
         self._uses_system_instruction = True
         return resp
 
-    async def _generate_async(self, prompt: str, *, use_system_instruction: bool):
+    async def _generate_async(
+        self, prompt: str, *, use_system_instruction: bool, system_rules: str = _SYSTEM_RULES,
+    ):
         config = (
-            _genai_types.GenerateContentConfig(system_instruction=_SYSTEM_RULES)
+            _genai_types.GenerateContentConfig(system_instruction=system_rules)
             if use_system_instruction else None
         )
         return await self._client.aio.models.generate_content(
@@ -248,15 +256,39 @@ class GeminiNativeAdapter:
 class OpenAICompatAdapter:
     """Translator adapter for any OpenAI-compatible /v1/chat/completions endpoint.
 
-    Tested against Groq, DeepSeek, Ollama, OpenRouter, SiliconFlow. base_url should
-    include the version segment (e.g. "https://api.groq.com/openai/v1").
+    Reuses a persistent httpx.AsyncClient connection pool (lazily initialized on
+    first request so HTTP mocks installed after __init__ still intercept calls).
     """
 
-    def __init__(self, *, base_url: str, api_key: str, model: str, timeout: float = 10.0):
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: float = 20.0,
+        reasoning_effort: str = "",
+    ):
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
         self._timeout = timeout
+        self._reasoning_effort = reasoning_effort
+        self._client: _httpx.AsyncClient | None = None
+
+    def _get_client(self) -> _httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = _httpx.AsyncClient(
+                base_url=self._base_url,
+                timeout=self._timeout,
+                limits=_httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
     async def translate(self, text: str, *, source: str, target: str) -> TranslationResult:
         user_prompt = _USER_TEMPLATE.format(
@@ -264,20 +296,24 @@ class OpenAICompatAdapter:
             source_name=_LANG_NAMES.get(source, source),
             target_name=_LANG_NAMES.get(target, target),
         )
+        system_rules = _select_system_rules(target)
         headers = {"Content-Type": "application/json"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
-        payload = {
+        payload: dict[str, Any] = {
             "model": self._model,
             "messages": [
-                {"role": "system", "content": _SYSTEM_RULES},
+                {"role": "system", "content": system_rules},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.0,
         }
+        if self._reasoning_effort:
+            payload["reasoning_effort"] = self._reasoning_effort
+
+        client = self._get_client()
         try:
-            async with _httpx.AsyncClient(base_url=self._base_url, timeout=self._timeout) as client:
-                resp = await client.post("/chat/completions", json=payload, headers=headers)
+            resp = await client.post("/chat/completions", json=payload, headers=headers)
         except _httpx.TimeoutException as exc:
             raise NetworkError(f"timeout: {exc}") from exc
         except _httpx.ConnectError as exc:
@@ -298,12 +334,12 @@ class OpenAICompatAdapter:
 
         try:
             body = resp.json()
-            translated = body["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, _json.JSONDecodeError) as exc:
+            raw_content = body["choices"][0]["message"].get("content")
+            translated = raw_content if isinstance(raw_content, str) else ""
+        except (KeyError, IndexError, AttributeError, _json.JSONDecodeError) as exc:
             raise RuntimeError(f"malformed response: {exc}; body={resp.text[:200]}") from exc
 
         # Strip reasoning-model thinking blocks (qwen3, deepseek-r1, etc.).
-        # The translator's internal monologue is noise to downstream audit + render UI.
         translated = re.sub(r"<think>.*?</think>\s*", "", translated, flags=re.DOTALL).strip()
 
         if not translated:
@@ -359,6 +395,26 @@ def _classify_code(exc: Exception) -> int | str:
     return "unknown"
 
 
+def _normalize_chain_error(exc: Exception) -> Exception:
+    """将 Gemini SDK / httpx 等底层异常归类到标准错误层次，确保链路可正确 failover。"""
+    if isinstance(exc, (RateLimitError, ServerError, NetworkError, AuthError, ClientError)):
+        return exc
+    if isinstance(exc, _httpx.RequestError):
+        return NetworkError(str(exc))
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        msg = getattr(exc, "message", None) or str(exc)
+        if code == 429:
+            return RateLimitError(f"rate limited (429): {msg[:200]}")
+        if 500 <= code < 600:
+            return ServerError(f"upstream {code}: {msg[:200]}")
+        if code in (401, 403):
+            return AuthError(f"unauthorized ({code})")
+        if 400 <= code < 500:
+            return ClientError(f"{code}: {msg[:200]}")
+    return exc
+
+
 class TranslatorChain:
     """Chain of NamedAdapter, with reactive failover on retryable errors and
     fatal short-circuit on auth/client errors. Active head comes from a callable
@@ -380,6 +436,17 @@ class TranslatorChain:
     def enabled_adapters(self) -> dict[str, NamedAdapter]:
         return dict(self._enabled_by_name)
 
+    async def aclose(self) -> None:
+        seen: set[int] = set()
+        for named in list(self._default_chain) + list(self._enabled_by_name.values()):
+            adapter = named.adapter
+            if id(adapter) in seen:
+                continue
+            seen.add(id(adapter))
+            closer = getattr(adapter, "aclose", None)
+            if callable(closer):
+                await closer()
+
     async def translate(self, text: str, *, source: str, target: str) -> AnnotatedResult:
         head_name = self._read_head()
         ordered = self._chain_starting_from(head_name)
@@ -388,12 +455,6 @@ class TranslatorChain:
     async def translate_with_head(
         self, text: str, *, source: str, target: str, head_name: str,
     ) -> AnnotatedResult:
-        """Like translate(), but bypasses active_head_reader and uses the given head.
-
-        Retry semantics: caller explicitly chooses which provider to attempt first.
-        Falls through default_chain (excluding head_name) on retryable errors, just
-        like the normal translate() flow but with a hand-picked head.
-        """
         if head_name not in self._enabled_by_name:
             raise ValueError(f"head_name {head_name!r} not in enabled providers")
         head = self._enabled_by_name[head_name]
@@ -404,7 +465,6 @@ class TranslatorChain:
     async def _run_ordered(
         self, text: str, *, source: str, target: str, ordered: list[NamedAdapter],
     ) -> AnnotatedResult:
-        """Shared core: try each adapter in order with retryable / fatal split."""
         attempts: list[str] = []
         errors: list[dict[str, Any]] = []
         for named in ordered:
@@ -414,21 +474,23 @@ class TranslatorChain:
                     result=result, provider_name=named.name,
                     failover_attempts=list(attempts), failover_errors=list(errors),
                 )
-            except (RateLimitError, ServerError, NetworkError) as exc:
-                attempts.append(named.name)
-                errors.append(_error_to_dict(named.name, exc))
-                continue
-            except (AuthError, ClientError) as exc:
-                _log.error("translator_config_error from %s: %s", named.name, exc)
-                raise TranslatorConfigError(
-                    provider=named.name, cause=exc,
-                    failover_attempts=list(attempts),
-                    failover_errors=list(errors) + [_error_to_dict(named.name, exc)],
-                ) from exc
+            except Exception as raw_exc:  # noqa: BLE001
+                exc = _normalize_chain_error(raw_exc)
+                if isinstance(exc, (RateLimitError, ServerError, NetworkError)):
+                    attempts.append(named.name)
+                    errors.append(_error_to_dict(named.name, exc))
+                    continue
+                if isinstance(exc, (AuthError, ClientError)):
+                    _log.error("translator_config_error from %s: %s", named.name, exc)
+                    raise TranslatorConfigError(
+                        provider=named.name, cause=exc,
+                        failover_attempts=list(attempts),
+                        failover_errors=list(errors) + [_error_to_dict(named.name, exc)],
+                    ) from exc
+                raise
         raise TranslatorChainExhausted(errors)
 
     def _chain_starting_from(self, head_name: str | None) -> list[NamedAdapter]:
-        """Build adapter list to attempt. See spec §2 'Chain ordering algorithm'."""
         if head_name is None or head_name not in self._enabled_by_name:
             if head_name is not None:
                 _log.warning("active_head %r not in enabled providers; using default_chain", head_name)

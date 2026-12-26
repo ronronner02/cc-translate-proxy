@@ -1,0 +1,89 @@
+version: "2.4"
+
+services:
+  cc-translate-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cc-translate-proxy:local
+    container_name: cc-translate-proxy
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    environment:
+      TZ: Asia/Shanghai
+      CC_I18N_PROXY_HOME: /data
+      CC_I18N_PROXY_HOST: 0.0.0.0
+      CC_I18N_PROXY_PORT: "8080"
+      ANTHROPIC_UPSTREAM: http://axonhub:8090
+      CC_I18N_UPSTREAM_TIMEOUT: "660"
+      CC_I18N_INTERNAL_TOKEN: "${CC_I18N_INTERNAL_TOKEN:-}"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - axonhub
+
+  cc-translate-render:
+    image: cc-translate-proxy:local
+    container_name: cc-translate-render
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    command: ["python", "scripts/render_server.py"]
+    depends_on:
+      cc-translate-proxy:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    environment:
+      TZ: Asia/Shanghai
+      CC_I18N_PROXY_HOME: /data
+      CC_I18N_RENDER_HOST: 0.0.0.0
+      CC_I18N_RENDER_PORT: "9090"
+      CC_I18N_PROXY_URL: http://cc-translate-proxy:8080
+      CC_I18N_INTERNAL_TOKEN: "${CC_I18N_INTERNAL_TOKEN:-}"
+      CC_I18N_RENDER_BASE_PATH: "${CC_I18N_RENDER_BASE_PATH:-/translate}"
+      CC_I18N_RENDER_TOKEN: "${CC_I18N_RENDER_TOKEN:-}"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9090/health', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    networks:
+      - axonhub
+
+networks:
+  axonhub:
+    external:
+      name: axonhub_axonhub-network

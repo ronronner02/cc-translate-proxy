@@ -14,6 +14,9 @@ class Config:
     emit_file_dir: Path
     log_protocol_observations: bool
     protocol_observations_path: Path
+    listen_host: str = "127.0.0.1"
+    upstream_timeout: float = 660.0
+    internal_token: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -23,6 +26,7 @@ class Config:
         emit_file_dir = Path(os.environ.get("CC_I18N_PROXY_EMIT_DIR", home / "emit"))
         emit_file_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         return cls(
+            listen_host=os.environ.get("CC_I18N_PROXY_HOST", "127.0.0.1"),
             listen_port=int(os.environ.get("CC_I18N_PROXY_PORT", "8080")),
             anthropic_upstream=os.environ.get("ANTHROPIC_UPSTREAM", "https://api.anthropic.com"),
             home=home,
@@ -31,4 +35,6 @@ class Config:
             emit_file_dir=emit_file_dir,
             log_protocol_observations=os.environ.get("CC_I18N_PROXY_LOG_PROTOCOL", "0") == "1",
             protocol_observations_path=home / "protocol-observations.md",
+            upstream_timeout=float(os.environ.get("CC_I18N_UPSTREAM_TIMEOUT", "660")),
+            internal_token=os.environ.get("CC_I18N_INTERNAL_TOKEN", ""),
         )

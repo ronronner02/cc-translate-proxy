@@ -1,15 +1,25 @@
-# cc-translate-proxy 翻譯 provider 設定範例
+# cc-translate-proxy 翻译 provider 配置示例
 #
 # 使用方式：
 #   1. cp providers.toml.example ~/.cc-i18n-proxy/providers.toml
-#   2. 編輯下面的 default_chain 跟 [providers.*] 選你要的 provider
-#   3. 對應的 API key 寫進 ~/.cc-i18n-proxy/.env (key 名要跟 api_key_env 對齊)
+#   2. 编辑下面的 default_chain 与 [providers.*] 选择所需翻译源
+#   3. 将对应的 API key 写入 ~/.cc-i18n-proxy/.env（变量名需与 api_key_env 一致）
 
-# default_chain：依序嘗試的 provider，前面失敗才 fallback 到下一個
-default_chain = ["gemini", "groq", "openrouter"]
+# default_chain：按顺序尝试的翻译源，前一个遇到 429/5xx/网络故障时自动 failover 到下一个
+default_chain = ["futureppo", "gemini", "groq", "openrouter"]
+
+# ─── FuturePPO / Cerebras gpt-oss-120b (OpenAI 兼容，超高速) ─────────
+[providers.futureppo]
+kind = "openai-compat"
+base_url = "https://api.futureppo.top/v1"
+api_key_env = "FUTUREPPO_API_KEY"
+model = "cerebras/gpt-oss-120b"
+display_name = "FuturePPO · Cerebras gpt-oss-120b"
+timeout = 25.0
+reasoning_effort = "low"
 
 # ─── Gemini (Google AI) ─────────────────────────────────────────────
-# 申請 key: https://aistudio.google.com/apikey
+# 申请 key: https://aistudio.google.com/apikey
 [providers.gemini]
 kind = "gemini-native"
 api_key_env = "GEMINI_API_KEY"
@@ -17,7 +27,7 @@ model = "gemini-2.5-flash"
 display_name = "Gemini 2.5 Flash"
 
 # ─── Groq ───────────────────────────────────────────────────────────
-# 申請 key: https://console.groq.com/keys
+# 申请 key: https://console.groq.com/keys
 [providers.groq]
 kind = "openai-compat"
 base_url = "https://api.groq.com/openai/v1"
@@ -26,7 +36,7 @@ model = "llama-3.3-70b-versatile"
 display_name = "Groq Llama 3.3 70B"
 
 # ─── OpenRouter ─────────────────────────────────────────────────────
-# 申請 key: https://openrouter.ai/keys
+# 申请 key: https://openrouter.ai/keys
 [providers.openrouter]
 kind = "openai-compat"
 base_url = "https://openrouter.ai/api/v1"
@@ -34,8 +44,8 @@ api_key_env = "OPENROUTER_API_KEY"
 model = "openai/gpt-4o-mini"
 display_name = "OpenRouter GPT-4o-mini"
 
-# ─── 本機 Ollama (可選，免 API key) ──────────────────────────────────
-# 啟動: ollama serve; 拉模型: ollama pull qwen2.5
+# ─── 本地 Ollama（可选，无需 API key） ───────────────────────────────
+# 启动: ollama serve; 拉取模型: ollama pull qwen2.5
 # [providers.ollama]
 # kind = "openai-compat"
 # base_url = "http://localhost:11434/v1"

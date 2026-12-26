@@ -150,7 +150,7 @@ header.topbar nav.session-tabs {
 
 
 INDEX_CSS = """
-  body { font-family: -apple-system, "PingFang TC", sans-serif;
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
          max-width: none; margin: 1em 0; padding: 0 1em; line-height: 1.6; }
   table { border-collapse: collapse; width: 100%; }
   th, td { padding: 0.4em 0.8em; text-align: left; border-bottom: 1px solid #ddd; }
@@ -168,7 +168,7 @@ INDEX_CSS = """
 
 
 RENDER_TEMPLATE_BASE = """<!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
 <title>cc-i18n: __SESSION__</title>
@@ -180,7 +180,7 @@ RENDER_TEMPLATE_BASE = """<!DOCTYPE html>
     margin: 0;
     overflow: hidden;
   }
-  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Segoe UI", sans-serif;
+  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Segoe UI", sans-serif;
          max-width: none; line-height: 1.65;
          color: #24292e;
          display: grid;
@@ -241,26 +241,27 @@ __TOPBAR_HTML__
 <div id="turns-meta"></div>
 <div id="header">
   <h1>__SESSION__</h1>
-  <a href="/">← all sessions</a>
+  <a href="__HOME_HREF__">← 全部会话</a>
 </div>
-<div id="output"><em class="muted">Loading…</em></div>
+<div id="output"><em class="muted">加载中…</em></div>
 <div id="sticky-prompt-bottom" class="sticky-prompt-bar sticky-prompt-bottom hidden" role="button" tabindex="0" onclick="_scrollToStickyTarget('sticky-prompt-bottom')"></div>
-<button id="recap-btn" class="recap-btn hidden" onclick="_toggleRecap()">🔄 recap</button>
-<div id="recap-panel" class="recap-panel hidden" role="dialog" aria-label="latest recap">
+<button id="recap-btn" class="recap-btn hidden" onclick="_toggleRecap()">🔄 摘要</button>
+<div id="recap-panel" class="recap-panel hidden" role="dialog" aria-label="最新摘要">
   <div class="recap-header">
-    <span>🔄 最新 recap</span>
-    <button class="recap-close" onclick="_toggleRecap()" aria-label="close">×</button>
+    <span>🔄 最新摘要 (recap)</span>
+    <button class="recap-close" onclick="_toggleRecap()" aria-label="关闭">×</button>
   </div>
   <div id="recap-meta" class="recap-meta"></div>
   <div id="recap-body" class="recap-body"></div>
 </div>
-<button id="scroll-bottom-btn" class="scroll-bottom-btn hidden" onclick="_scrollToBottom()" aria-label="scroll to bottom" title="scroll to bottom">⬇</button>
+<button id="scroll-bottom-btn" class="scroll-bottom-btn hidden" onclick="_scrollToBottom()" aria-label="滚动到底部" title="滚动到底部">⬇</button>
 </main>
 <script>
 const _chatArea = () => document.getElementById('chat-area');
+const BASE_PATH = "__BASE_PATH__";
 const SESSION_ID = "__SESSION_ID__";
 const WORKSPACE_ID = "__WORKSPACE_ID__";
-const _LAST_ENABLE_URL = '/api/last-enable?workspace=' + encodeURIComponent(WORKSPACE_ID);
+const _LAST_ENABLE_URL = BASE_PATH + '/api/last-enable?workspace=' + encodeURIComponent(WORKSPACE_ID);
 
 let _lastEnableBaselineTs = 0;
 
@@ -283,7 +284,7 @@ async function _pollLastEnable() {
     if (!data || typeof data.ts !== 'number') return;
     if (data.ts <= _lastEnableBaselineTs) return;
     if (data.session_id && data.session_id !== SESSION_ID) {
-      location.replace('/' + encodeURIComponent(WORKSPACE_ID) + '/' + encodeURIComponent(data.session_id));
+      location.replace(BASE_PATH + '/' + encodeURIComponent(WORKSPACE_ID) + '/' + encodeURIComponent(data.session_id));
       return;
     }
     _lastEnableBaselineTs = data.ts;
@@ -292,31 +293,34 @@ async function _pollLastEnable() {
 
 _initLastEnableBaseline().then(() => setInterval(_pollLastEnable, 1500));
 
+function _escape(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
 function _badge(arrow, name, failoverCount, status) {
   let classes = 'badge';
   let suffix = '';
   if (status === 'translator_config_error') {
     classes += ' badge-error';
-    return `<span class="${classes}">${arrow} ❌ config error</span>`;
+    return `<span class="${classes}">${arrow} ❌ 配置错误</span>`;
   }
   if (status === 'translate_api_outage') {
     classes += ' badge-error';
-    return `<span class="${classes}">${arrow} ⚠️ all providers failed</span>`;
+    return `<span class="${classes}">${arrow} ⚠️ 所有翻译源均失败</span>`;
   }
   if (failoverCount > 0) suffix = ' ⚠️';
   if (!name) {
     classes += ' badge-legacy';
-    return `<span class="${classes}">${arrow} (legacy)</span>`;
+    return `<span class="${classes}">${arrow} (旧记录)</span>`;
   }
-  return `<span class="${classes}">${arrow} ${name}${suffix}</span>`;
+  return `<span class="${classes}">${arrow} ${_escape(name)}${suffix}</span>`;
 }
 
 async function _loadTurns() {
-  const resp = await fetch(`/api/session/${SESSION_ID}/turns`);
+  const resp = await fetch(`${BASE_PATH}/api/session/${encodeURIComponent(SESSION_ID)}/turns`);
   if (!resp.ok) return;
   const turns = await resp.json();
 
-  // Build retry_index: original_turn_id → most-recent retry turn
   const retryIndex = {};
   for (const t of turns) {
     if (t.retry_of != null) {
@@ -326,8 +330,8 @@ async function _loadTurns() {
 
   const container = document.getElementById('turns-meta');
   container.innerHTML = turns.filter(t => t.retry_of == null).map((t, idx) => {
-    const userP = t.translation_providers_display && t.translation_providers_display.user || '(none)';
-    const asstP = t.translation_providers_display && t.translation_providers_display.assistant || '(none)';
+    const userP = t.translation_providers_display && t.translation_providers_display.user || '(无)';
+    const asstP = t.translation_providers_display && t.translation_providers_display.assistant || '(无)';
     const userF = (t.failover_attempts && t.failover_attempts.user || []).length;
     const asstF = (t.failover_attempts && t.failover_attempts.assistant || []).length;
     const userS = t.translation_status && t.translation_status.user || '';
@@ -338,7 +342,7 @@ async function _loadTurns() {
     if (asstS !== 'ok') {
       if (retry && retry.translation_status && retry.translation_status.assistant === 'ok') {
         const provName = (retry.translation_providers_display && retry.translation_providers_display.assistant) || (retry.translation_providers && retry.translation_providers.assistant) || '';
-        errorBanner = '<div class="retry-success-note">(重試成功，使用 ' + _escape(provName) + ')</div>';
+        errorBanner = '<div class="retry-success-note">(重试成功，使用 ' + _escape(provName) + ')</div>';
       } else {
         const failErr = (t.failover_errors && t.failover_errors.assistant && t.failover_errors.assistant[0]) || {};
         const errCode = failErr.code != null ? failErr.code : '?';
@@ -346,7 +350,7 @@ async function _loadTurns() {
         const errMsg = (failErr.message || '').slice(0, 120);
         errorBanner = '<div class="error-banner">' +
           '<span class="error-msg">⚠️ assistant: ' + _escape(errCode) + ' from ' + _escape(errProv) + ': ' + _escape(errMsg) + '</span>' +
-          '<button class="retry-btn" onclick="_retryTurn(' + t.turn_id + ', this)">重試</button>' +
+          '<button class="retry-btn" onclick="_retryTurn(' + Number(t.turn_id) + ', this)">重试</button>' +
         '</div>';
       }
     }
@@ -354,7 +358,7 @@ async function _loadTurns() {
     const isHealthy = asstS === 'ok' && userS === 'ok' && userF === 0 && asstF === 0;
     const turnMeta = isHealthy ? '' :
       '<div class="turn-meta">' +
-      '<span class="turn-id">turn ' + (t.turn_id != null ? t.turn_id : idx+1) + '</span>' +
+      '<span class="turn-id">turn ' + (t.turn_id != null ? _escape(t.turn_id) : idx+1) + '</span>' +
       _badge('→', userP, userF, userS) +
       _badge('←', asstP, asstF, asstS) +
       '</div>';
@@ -362,15 +366,11 @@ async function _loadTurns() {
   }).join('');
 }
 
-function _escape(s) {
-  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-
 async function _retryTurn(turnId, btn) {
   btn.disabled = true;
-  btn.textContent = "重試中...";
+  btn.textContent = "重试中...";
   try {
-    const resp = await fetch(`/api/session/${SESSION_ID}/turns/${turnId}/retry`, {
+    const resp = await fetch(`${BASE_PATH}/api/session/${encodeURIComponent(SESSION_ID)}/turns/${turnId}/retry`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({}),
@@ -379,20 +379,20 @@ async function _retryTurn(turnId, btn) {
       location.reload();
     } else {
       const err = await resp.json().catch(() => ({}));
-      alert("重試失敗: " + (err.detail || resp.statusText));
+      alert("重试失败: " + (err.detail || resp.statusText));
       btn.disabled = false;
-      btn.textContent = "重試";
+      btn.textContent = "重试";
     }
   } catch (e) {
-    alert("重試失敗: " + e.message);
+    alert("重试失败: " + e.message);
     btn.disabled = false;
-    btn.textContent = "重試";
+    btn.textContent = "重试";
   }
 }
 
 async function _loadRecap() {
   try {
-    const resp = await fetch(`/api/session/${SESSION_ID}/recap/latest`);
+    const resp = await fetch(`${BASE_PATH}/api/session/${encodeURIComponent(SESSION_ID)}/recap/latest`);
     if (!resp.ok) return;
     const data = await resp.json();
     const body = data.assistant_zh || '';
@@ -530,14 +530,14 @@ let lastErr = null;
 
 async function refresh() {
   try {
-    const r = await fetch("/raw/" + session + "?t=" + Date.now(), { cache: "no-store" });
+    const r = await fetch(BASE_PATH + "/raw/" + encodeURIComponent(session) + "?t=" + Date.now(), { cache: "no-store" });
     if (!r.ok) {
-      setStatus(`error ${r.status}`);
+      setStatus(`错误 ${r.status}`);
       return;
     }
     const md = await r.text();
     if (md.length === lastLen) {
-      setStatus(`${md.length} chars`);
+      setStatus(`${md.length} 字符`);
       return;
     }
     lastLen = md.length;
@@ -546,16 +546,16 @@ async function refresh() {
     const wasAtBottom = ca
       ? (ca.scrollTop + ca.clientHeight >= ca.scrollHeight - 120)
       : true;
-    out.innerHTML = md.trim() ? DOMPurify.sanitize(marked.parse(md)) : '<em class="muted">(empty)</em>';
+    out.innerHTML = md.trim() ? DOMPurify.sanitize(marked.parse(md)) : '<em class="muted">（暂无内容）</em>';
     _ensurePromptIds();
     if (wasAtBottom && ca) ca.scrollTop = ca.scrollHeight;
     _updateStickyBars();
     _updateScrollBottomBtn();
-    setStatus(`${md.length} chars`);
+    setStatus(`${md.length} 字符`);
     lastErr = null;
   } catch (e) {
     if (lastErr !== "offline") {
-      setStatus("offline — proxy not running?");
+      setStatus("离线 — 代理未运行？");
       lastErr = "offline";
     }
   }

@@ -33,6 +33,8 @@ class ProviderEntry:
     display_name: str
     base_url: str = ""
     enabled: bool = True
+    timeout: float | None = None
+    reasoning_effort: str = ""
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,8 @@ def load_providers_config(
             if field_name not in entry:
                 raise ValueError(f"provider {name!r}: missing required field {field_name!r}")
 
+        raw_timeout = entry.get("timeout")
+        timeout = float(raw_timeout) if raw_timeout is not None else None
         providers[name] = ProviderEntry(
             name=name,
             kind=kind,
@@ -92,6 +96,8 @@ def load_providers_config(
             display_name=entry["display_name"],
             base_url=entry.get("base_url", ""),
             enabled=entry.get("enabled", True),
+            timeout=timeout,
+            reasoning_effort=str(entry.get("reasoning_effort", "") or ""),
         )
 
     return ProvidersConfig(default_chain=default_chain, providers=providers)
@@ -151,9 +157,15 @@ def _build_adapter(
 
     try:
         if entry.kind == "openai-compat":
-            timeout = 30.0 if _is_local(entry.base_url) else 10.0
+            timeout = entry.timeout if entry.timeout is not None else (
+                30.0 if _is_local(entry.base_url) else 20.0
+            )
             return OpenAICompatAdapter(
-                base_url=entry.base_url, api_key=api_key, model=entry.model, timeout=timeout,
+                base_url=entry.base_url,
+                api_key=api_key,
+                model=entry.model,
+                timeout=timeout,
+                reasoning_effort=entry.reasoning_effort,
             )
         if entry.kind == "gemini-native":
             return GeminiNativeAdapter(api_key=api_key, model=entry.model)
