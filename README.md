@@ -118,6 +118,8 @@ curl -fsSL https://raw.githubusercontent.com/ronronner02/cc-translate-proxy/main
 | `ANTHROPIC_UPSTREAM` | `https://api.anthropic.com` | 上游服务地址（如 `http://axonhub:8090`） |
 | `CC_I18N_UPSTREAM_TIMEOUT` | `660` | 上游流式读取超时时间（秒） |
 | `CC_I18N_INTERNAL_TOKEN` | 空 | 可选，内部 `/v1/internal/retry` 鉴权令牌 |
+| `CC_I18N_INLINE_RESPONSE` | `0`（Docker 默认 `1`） | 设为 `1` 时回程直接将 assistant 正文内联翻译为简体中文返回给客户端，并持久化反向映射用于下轮无损还原原始英文 |
+| `CC_I18N_FAIL_CLOSED_USER` | `0`（Docker 默认 `1`） | 设为 `1` 时若去程中译英整链失败则直接拦截并返回错误（不向 Anthropic 透传原文中文） |
 | `CC_I18N_RENDER_HOST` | `127.0.0.1` | 渲染服务监听地址 |
 | `CC_I18N_RENDER_PORT` | `9090` | 渲染服务监听端口 |
 | `CC_I18N_PROXY_URL` | `http://localhost:8080` | 渲染服务调用代理重试接口的地址 |

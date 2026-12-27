@@ -156,7 +156,16 @@ class TranslationPipeline:
         self._translator = translator
         self._cache = cache
 
-    async def translate_request_body(self, body: dict[str, Any]) -> PipelineResult:
+    @property
+    def cache(self) -> TranslationCache:
+        return self._cache
+
+    async def translate_request_body(
+        self,
+        body: dict[str, Any],
+        *,
+        restore_assistant_history: bool = False,
+    ) -> PipelineResult:
         new_body = dict(body)
         messages = list(body.get("messages", []))
         sources_seen: set[str] = set()
@@ -222,13 +231,58 @@ class TranslationPipeline:
                             _plan_system_text_parts(t), target_lang="en-system",
                         )
 
-        # 第一步 B：扫描全部 user 消息块（含普通正文与含中文的 `<system-reminder>`）。
+        # 第一步 B：扫描全部 user 与 assistant 消息块。
+        # - user：正文按中译英翻译，含中文的 `<system-reminder>` 按系统规则转英文。
+        # - assistant：仅处理 `type == "text"`（绝对不动 thinking/signature/tool_use），
+        #   优先查 assistant_reverse 无损还原当初原文英文以保住 Prompt Caching，未命中时再兜底翻译为英文。
         per_msg_plans: dict[int, dict[int | None, list[tuple[str, str, str, str | None]]]] = {}
+        direct_restored: dict[int, dict[int | None, str]] = {}
 
         for msg_idx, msg in enumerate(messages):
-            if not isinstance(msg, dict) or msg.get("role") != "user":
+            if not isinstance(msg, dict):
                 continue
+            role = msg.get("role")
             content = msg.get("content", "")
+
+            if role == "assistant":
+                if not restore_assistant_history:
+                    continue
+                asst_restored: dict[int | None, str] = {}
+                asst_plans: dict[int | None, list[tuple[str, str, str, str | None]]] = {}
+                if isinstance(content, str):
+                    if has_cjk(content):
+                        rev = await self._cache.get_assistant_reverse(content)
+                        if rev is not None:
+                            asst_restored[None] = rev
+                            sources_seen.add("cache")
+                        else:
+                            asst_plans[None] = await _register_parts(
+                                [("", content, "", True)], target_lang="en",
+                            )
+                elif isinstance(content, list):
+                    for idx, block in enumerate(content):
+                        if not isinstance(block, dict) or block.get("type") != "text":
+                            continue
+                        t = block.get("text", "")
+                        if not isinstance(t, str) or not has_cjk(t):
+                            continue
+                        rev = await self._cache.get_assistant_reverse(t)
+                        if rev is not None:
+                            asst_restored[idx] = rev
+                            sources_seen.add("cache")
+                        else:
+                            asst_plans[idx] = await _register_parts(
+                                [("", t, "", True)], target_lang="en",
+                            )
+                if asst_restored:
+                    direct_restored[msg_idx] = asst_restored
+                if asst_plans:
+                    per_msg_plans[msg_idx] = asst_plans
+                continue
+
+            if role != "user":
+                continue
+
             classified = classify_user_content(content)
             block_plans: dict[int | None, list[tuple[str, str, str, str | None]]] = {}
 
@@ -329,17 +383,20 @@ class TranslationPipeline:
                     new_system.append(blk)
             new_body["system"] = new_system
 
-        # 第三步 B：按原顺序重建 messages。
+        # 第三步 B：按原顺序重建 messages（合并无损还原与新翻译块）。
         new_messages: list[dict[str, Any]] = []
         for msg_idx, msg in enumerate(messages):
             block_plans = per_msg_plans.get(msg_idx)
-            if not block_plans:
+            restored_map = direct_restored.get(msg_idx)
+            if not block_plans and not restored_map:
                 new_messages.append(msg)
                 continue
-            translated_map = {
-                idx: _render_plan(plan)
-                for idx, plan in block_plans.items()
-            }
+            translated_map: dict[int | None, str] = {}
+            if restored_map:
+                translated_map.update(restored_map)
+            if block_plans:
+                for idx, plan in block_plans.items():
+                    translated_map[idx] = _render_plan(plan)
             new_msg = dict(msg)
             new_msg["content"] = rebuild_user_content(msg.get("content", ""), translated_map)
             new_messages.append(new_msg)

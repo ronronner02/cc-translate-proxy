@@ -124,7 +124,7 @@ Language & terminology rules:
   - Cap: at most 2-3 English jargon per sentence; 3+ "translatable but kept" English words = over-stuffed, translate more.
 
 Output rules:
-- Preserve code blocks, inline code (`...`), file paths, CLI commands, URLs, and markdown formatting verbatim.
+- Preserve code blocks, inline code (`...`), file paths, markdown link targets (`[label](exact/path)`), CLI commands, URLs, and markdown formatting verbatim — NEVER alter or misspell a single character inside filenames, paths, URLs, or code.
 - Output ONLY the translation. No preamble, no explanation, no quotes, no trailing labels like "Translation:".
 - If the input is already in the target language, return it unchanged."""
 
@@ -330,6 +330,9 @@ class OpenAICompatAdapter:
         if resp.status_code == 401:
             raise AuthError("unauthorized (401)")
         if 400 <= resp.status_code < 500:
+            # 聚合中转站将上游模型暂时异常包装为 4xx + upstream_error 时，按可重试服务端异常触发 failover。
+            if '"upstream_error"' in resp.text:
+                raise ServerError(f"upstream {resp.status_code}: {resp.text[:200]}")
             raise ClientError(f"{resp.status_code}: {resp.text[:200]}")
 
         try:
@@ -401,6 +404,8 @@ def _normalize_chain_error(exc: Exception) -> Exception:
         return exc
     if isinstance(exc, _httpx.RequestError):
         return NetworkError(str(exc))
+    if isinstance(exc, RuntimeError):
+        return ServerError(str(exc))
     code = getattr(exc, "code", None)
     if isinstance(code, int):
         msg = getattr(exc, "message", None) or str(exc)

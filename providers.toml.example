@@ -6,10 +6,28 @@
 #   3. 将对应的 API key 写入 ~/.cc-i18n-proxy/.env（变量名需与 api_key_env 一致）
 
 # default_chain：按顺序尝试的翻译源，前一个遇到 429/5xx/网络故障时自动 failover 到下一个
-default_chain = ["futureppo", "gemini", "groq", "openrouter"]
+default_chain = ["gemini_31_lite", "gemini_35_lite", "cerebras_oss", "gemini", "groq", "openrouter"]
 
-# ─── FuturePPO / Cerebras gpt-oss-120b (OpenAI 兼容，超高速) ─────────
-[providers.futureppo]
+# ─── FuturePPO / Gemini 3.1 Flash-Lite（无思考链，亚秒级首选） ─────────
+[providers.gemini_31_lite]
+kind = "openai-compat"
+base_url = "https://api.futureppo.top/v1"
+api_key_env = "FUTUREPPO_API_KEY"
+model = "gemini-3.1-flash-lite"
+display_name = "FuturePPO · Gemini 3.1 Flash-Lite"
+timeout = 15.0
+
+# ─── FuturePPO / Gemini 3.5 Flash-Lite（无思考链，亚秒级备选） ─────────
+[providers.gemini_35_lite]
+kind = "openai-compat"
+base_url = "https://api.futureppo.top/v1"
+api_key_env = "FUTUREPPO_API_KEY"
+model = "gemini-3.5-flash-lite"
+display_name = "FuturePPO · Gemini 3.5 Flash-Lite"
+timeout = 15.0
+
+# ─── FuturePPO / Cerebras gpt-oss-120b (OpenAI 兼容，高速兜底) ─────────
+[providers.cerebras_oss]
 kind = "openai-compat"
 base_url = "https://api.futureppo.top/v1"
 api_key_env = "FUTUREPPO_API_KEY"

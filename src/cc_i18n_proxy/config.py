@@ -17,6 +17,8 @@ class Config:
     listen_host: str = "127.0.0.1"
     upstream_timeout: float = 660.0
     internal_token: str = ""
+    inline_response_translation: bool = False
+    fail_closed_user: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -37,4 +39,6 @@ class Config:
             protocol_observations_path=home / "protocol-observations.md",
             upstream_timeout=float(os.environ.get("CC_I18N_UPSTREAM_TIMEOUT", "660")),
             internal_token=os.environ.get("CC_I18N_INTERNAL_TOKEN", ""),
+            inline_response_translation=os.environ.get("CC_I18N_INLINE_RESPONSE", "0") == "1",
+            fail_closed_user=os.environ.get("CC_I18N_FAIL_CLOSED_USER", "0") == "1",
         )
