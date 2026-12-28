@@ -39,10 +39,18 @@ _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,128}$")
 _MAX_TRACKED_SESSIONS = 1000
 _MAX_CAPTURE_BYTES = 32 * 1024 * 1024  # 32 MiB 上限，避免异常超大响应撑爆内存
 _MARKER_PREFIX_BYTES = b"[CC_I18N_PROXY:"
+_COMPACT_CONTINUATION_BYTES = b"This session is being continued from a previous conversation"
+_COMPACT_CONTINUATION_PREFIX = "This session is being continued from a previous conversation"
+_COMPACT_INTL_CUES = (
+    "translation proxy mode enabled",
+    "已启用翻译代理模式",
+    "proxy_state: enabled",
+    "cc-translate-proxy",
+)
 _HAS_LATIN_RE = re.compile(r"[A-Za-z]")
 _SSE_KEEPALIVE_INTERVAL = 10.0
 _SSE_PING_FRAME = b'event: ping\ndata: {"type":"ping"}\n\n'
-_EMIT_SKIP_SOURCES = frozenset({"recap", "hook", "command", "suggestion"})
+_EMIT_SKIP_SOURCES = frozenset({"recap", "hook", "command", "suggestion", "compaction"})
 
 
 class _RetryReq(_BaseModel):
@@ -325,9 +333,10 @@ def build_app(
         if request.url.query:
             target_path = f"{target_path}?{request.url.query}"
 
-        # 快速零拷贝直通路径：无 marker、无活跃翻译会话且未开协议日志时，完全跳过 JSON 解析与重序列化。
+        # 快速零拷贝直通路径：无 marker、无压缩续接特征、无活跃翻译会话且未开协议日志时，跳过 JSON 解析。
         has_marker_hint = _MARKER_PREFIX_BYTES in raw_bytes
-        if not has_marker_hint and not sessions and not cfg.log_protocol_observations:
+        has_compact_hint = _COMPACT_CONTINUATION_BYTES in raw_bytes
+        if not has_marker_hint and not has_compact_hint and not sessions and not cfg.log_protocol_observations:
             return await _stream_forward(
                 upstream_client,
                 target_path=target_path,
@@ -358,6 +367,8 @@ def build_app(
             await asyncio.to_thread(_log_protocol, cfg, raw_body)
 
         body, marker_decision = scan_and_strip_markers(raw_body)
+        if marker_decision is None:
+            marker_decision = _detect_compacted_intl_continuation(body, request.headers)
 
         if marker_decision is not None and marker_decision.get("uuid"):
             session_id = marker_decision["uuid"]
@@ -919,16 +930,29 @@ async def _stream_forward_inline(
         }
 
         blocks = data.get("content")
+        compaction_req = _is_compaction_request(original_body)
         if isinstance(blocks, list):
             for block in blocks:
                 if isinstance(block, dict) and block.get("type") == "text":
                     block_en = block.get("text", "")
                     if isinstance(block_en, str) and block_en:
-                        block_zh, b_meta = await _translate_assistant_text_block(chain, cache, block_en)
-                        block["text"] = block_zh
-                        all_en.append(block_en)
-                        all_zh.append(block_zh)
-                        _merge_assistant_meta(asst_meta, b_meta)
+                        if compaction_req or _is_compaction_summary_text(block_en):
+                            # 压缩摘要保持纯英文并注入 ENABLE marker，确保 `/compact` 后自动续持翻译模式且不污染上下文。
+                            patched = _inject_enable_marker_into_compaction(
+                                block_en,
+                                session_id=session_id,
+                                workspace_id=workspace_id,
+                                workspace_name=workspace_name,
+                            )
+                            block["text"] = patched
+                            all_en.append(block_en)
+                            all_zh.append(block_en)
+                        else:
+                            block_zh, b_meta = await _translate_assistant_text_block(chain, cache, block_en)
+                            block["text"] = block_zh
+                            all_en.append(block_en)
+                            all_zh.append(block_zh)
+                            _merge_assistant_meta(asst_meta, b_meta)
 
         if len(all_en) > 1 and cache is not None:
             await cache.set_assistant_reverse("".join(all_zh), "".join(all_en))
@@ -978,21 +1002,39 @@ async def _stream_forward_inline(
         }
         last_yield_ts = time.monotonic()
 
+        compaction_req = _is_compaction_request(original_body)
+
         async def _flush_text_block(idx: int) -> list[bytes]:
             chunks = text_blocks.pop(idx, [])
             extras = text_extra_frames.pop(idx, [])
             out_frames: list[bytes] = []
             block_en = "".join(chunks)
             if block_en:
-                block_zh, b_meta = await _translate_assistant_text_block(chain, cache, block_en)
-                all_en.append(block_en)
-                all_zh.append(block_zh)
-                _merge_assistant_meta(asst_meta, b_meta)
-                out_frames.append(_encode_sse_event("content_block_delta", {
-                    "type": "content_block_delta",
-                    "index": idx,
-                    "delta": {"type": "text_delta", "text": block_zh},
-                }))
+                if compaction_req or _is_compaction_summary_text(block_en):
+                    # 压缩摘要保持纯英文并在 `<summary>` 中注入 ENABLE marker，避免 `/compact` 清除翻译模式或写入中文摘要。
+                    delivered = _inject_enable_marker_into_compaction(
+                        block_en,
+                        session_id=session_id,
+                        workspace_id=workspace_id,
+                        workspace_name=workspace_name,
+                    )
+                    all_en.append(block_en)
+                    all_zh.append(block_en)
+                    out_frames.append(_encode_sse_event("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "text_delta", "text": delivered},
+                    }))
+                else:
+                    block_zh, b_meta = await _translate_assistant_text_block(chain, cache, block_en)
+                    all_en.append(block_en)
+                    all_zh.append(block_zh)
+                    _merge_assistant_meta(asst_meta, b_meta)
+                    out_frames.append(_encode_sse_event("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "text_delta", "text": block_zh},
+                    }))
             out_frames.extend(extras)
             return out_frames
 
@@ -1161,6 +1203,8 @@ async def _write_audit_and_emit(
             effective_raw_en = direct_user_en
 
         prompt_source = _classify_user_text(effective_raw_zh)
+        if _is_compaction_request(original_body) or _is_compaction_summary_text(assistant_en):
+            prompt_source = "compaction"
         user_zh = _clean_display_user_text(effective_raw_zh) if prompt_source == "human" else effective_raw_zh
         user_en = _clean_display_user_text(effective_raw_en) if prompt_source == "human" else effective_raw_en
 
@@ -1341,6 +1385,59 @@ _RECAP_USER_PATTERNS = (
     "The user stepped away",
     "The user is coming back",
 )
+
+
+def _is_compaction_summary_text(text: str) -> bool:
+    if not text:
+        return False
+    stripped = text.lstrip()
+    return stripped.startswith(("<summary>", "<analysis>")) and "<summary>" in stripped
+
+
+def _is_compaction_request(body: dict[str, Any]) -> bool:
+    last_text = _flatten_user_text(body)
+    return "Your task is to create a detailed summary of the conversation so far" in last_text
+
+
+def _inject_enable_marker_into_compaction(
+    text_en: str,
+    *,
+    session_id: str,
+    workspace_id: str,
+    workspace_name: str,
+) -> str:
+    if "[CC_I18N_PROXY:" in text_en:
+        return text_en
+    safe_ws_name = re.sub(r"[\]\r\n\t]+", " ", workspace_name or "default").strip()[:64] or "default"
+    marker = (
+        f"[CC_I18N_PROXY:ENABLE_THIS_SESSION:uuid={session_id}"
+        f":workspace={workspace_id or 'default'}:workspace_name={safe_ws_name}]"
+    )
+    if "<summary>" in text_en:
+        return text_en.replace("<summary>", f"<summary>\n{marker}\n", 1)
+    return f"{marker}\n{text_en}"
+
+
+def _detect_compacted_intl_continuation(body: dict[str, Any], headers) -> dict[str, str] | None:
+    """兜底识别在旧版代理下已被 `/compact` 压掉 marker 但仍携带翻译模式说明的续接会话。"""
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return None
+    first = msgs[0]
+    if not isinstance(first, dict) or first.get("role") != "user":
+        return None
+    first_text = _extract_message_text(first)
+    if _COMPACT_CONTINUATION_PREFIX not in first_text:
+        return None
+    lowered = first_text.lower()
+    if any(cue in lowered for cue in _COMPACT_INTL_CUES):
+        return {
+            "action": "enable",
+            "uuid": _derive_session_id(body, headers),
+            "workspace_id": "default",
+            "workspace_name": "compacted",
+        }
+    return None
 
 
 def _classify_user_text(user_zh: str) -> str:
