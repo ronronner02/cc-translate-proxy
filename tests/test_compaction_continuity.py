@@ -168,3 +168,40 @@ def test_retroactive_already_compacted_session_auto_recovers_and_respects_normal
     assert r2.status_code == 200
     parts2, _ = _parse_anthropic_sse(r2.content)
     assert "".join(parts2) == "Back to English."
+
+
+@respx.mock
+def test_sess_prefixed_uuid_marker_in_compacted_summary_matches_strips_and_translates(compact_client):
+    """复现线上 bug：压缩注入的 uuid=sess-1ca66c5d46fd 因含非 hex 字符曾被正则漏匹配。"""
+    client, _adapter, _cfg = compact_client
+    route = respx.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            content=_sse_text("All tasks finished."),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    compacted_with_sess_uuid = (
+        "This session is being continued from a previous conversation that ran out of context.\n\n"
+        "[CC_I18N_PROXY:ENABLE_THIS_SESSION:uuid=sess-1ca66c5d46fd:workspace=default:workspace_name=compacted]\n"
+        "(Translation mode is on: I reply in clear natural English and the proxy translates to Simplified Chinese.)"
+    )
+    r = client.post(
+        "/v1/messages",
+        json={
+            "model": "claude-opus-5-6",
+            "stream": True,
+            "messages": [
+                {"role": "user", "content": compacted_with_sess_uuid},
+                {"role": "user", "content": "帮我看下当前状态"},
+            ],
+        },
+    )
+    assert r.status_code == 200
+    parts, _ = _parse_anthropic_sse(r.content)
+    assert "".join(parts) == "中文(All tasks finished.)"
+
+    sent = json.loads(route.calls[0].request.content)
+    assert "[CC_I18N_PROXY:" not in sent["messages"][0]["content"]
+    assert sent["messages"][1]["content"] == "EN(帮我看下当前状态)"

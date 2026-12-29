@@ -45,6 +45,8 @@ _COMPACT_INTL_CUES = (
     "translation proxy mode enabled",
     "已启用翻译代理模式",
     "proxy_state: enabled",
+    "proxy_state enabled",
+    "proxy translates to simplified chinese",
     "cc-translate-proxy",
 )
 _HAS_LATIN_RE = re.compile(r"[A-Za-z]")
@@ -85,19 +87,19 @@ def _trace(event: dict[str, object]) -> None:
 
 
 MARKER_ENABLE_RE = re.compile(
-    r"\[CC_I18N_PROXY:ENABLE_THIS_SESSION:uuid=([a-fA-F0-9]{1,64})"
+    r"\[CC_I18N_PROXY:ENABLE_THIS_SESSION:uuid=([A-Za-z0-9_\-]{1,64})"
     r"(?::workspace=([A-Za-z0-9_\-]{1,64}))?"
     r"(?::workspace_name=([^\]]{1,128}))?\]"
 )
 MARKER_DISABLE_RE = re.compile(
-    r"\[CC_I18N_PROXY:DISABLE_THIS_SESSION:uuid=([a-fA-F0-9]{1,64})\]"
+    r"\[CC_I18N_PROXY:DISABLE_THIS_SESSION:uuid=([A-Za-z0-9_\-]{1,64})\]"
 )
 _MARKER_ANY_RE = re.compile(
     r"\[CC_I18N_PROXY:(?:"
-    r"(?P<act_en>ENABLE_THIS_SESSION|TOGGLE_THIS_SESSION):uuid=(?P<en_uuid>[a-fA-F0-9]{1,64})"
+    r"(?P<act_en>ENABLE_THIS_SESSION|TOGGLE_THIS_SESSION):uuid=(?P<en_uuid>[A-Za-z0-9_\-]{1,64})"
     r"(?::workspace=(?P<ws_id>[A-Za-z0-9_\-]{1,64}))?"
     r"(?::workspace_name=(?P<ws_name>[^\]]{1,128}))?"
-    r"|DISABLE_THIS_SESSION:uuid=(?P<dis_uuid>[a-fA-F0-9]{1,64}))\]"
+    r"|DISABLE_THIS_SESSION:uuid=(?P<dis_uuid>[A-Za-z0-9_\-]{1,64}))\]"
 )
 _COMMAND_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.DOTALL)
 _USER_REQUEST_RE = re.compile(r"User request:[ \t]*(.*)$", re.DOTALL)
@@ -1406,16 +1408,18 @@ def _inject_enable_marker_into_compaction(
     workspace_id: str,
     workspace_name: str,
 ) -> str:
-    if "[CC_I18N_PROXY:" in text_en:
-        return text_en
+    # 先剥离摘要中可能由模型复述残留的旧 marker，再统一写入当前会话的有效 ENABLE marker。
+    cleaned = _MARKER_ANY_RE.sub("", text_en)
+    safe_sid = session_id if _SAFE_SESSION_ID_RE.match(session_id or "") else hashlib.sha256((session_id or "default").encode("utf-8")).hexdigest()[:12]
+    safe_ws_id = workspace_id if _SAFE_SESSION_ID_RE.match(workspace_id or "") else "default"
     safe_ws_name = re.sub(r"[\]\r\n\t]+", " ", workspace_name or "default").strip()[:64] or "default"
     marker = (
-        f"[CC_I18N_PROXY:ENABLE_THIS_SESSION:uuid={session_id}"
-        f":workspace={workspace_id or 'default'}:workspace_name={safe_ws_name}]"
+        f"[CC_I18N_PROXY:ENABLE_THIS_SESSION:uuid={safe_sid}"
+        f":workspace={safe_ws_id}:workspace_name={safe_ws_name}]"
     )
-    if "<summary>" in text_en:
-        return text_en.replace("<summary>", f"<summary>\n{marker}\n", 1)
-    return f"{marker}\n{text_en}"
+    if "<summary>" in cleaned:
+        return cleaned.replace("<summary>", f"<summary>\n{marker}\n", 1)
+    return f"{marker}\n{cleaned}"
 
 
 def _detect_compacted_intl_continuation(body: dict[str, Any], headers) -> dict[str, str] | None:
@@ -1431,9 +1435,10 @@ def _detect_compacted_intl_continuation(body: dict[str, Any], headers) -> dict[s
         return None
     lowered = first_text.lower()
     if any(cue in lowered for cue in _COMPACT_INTL_CUES):
+        derived = _derive_session_id(body, headers).removeprefix("sess-")
         return {
             "action": "enable",
-            "uuid": _derive_session_id(body, headers),
+            "uuid": derived,
             "workspace_id": "default",
             "workspace_name": "compacted",
         }
